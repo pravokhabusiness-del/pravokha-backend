@@ -142,6 +142,7 @@ app.get('/', (req, res) => {
 if (config.nodeEnv !== 'test') {
     app.use('/api/auth/login', authLimiter);
     app.use('/api/auth/register', authLimiter);
+    app.use('/api/auth/register-seller', authLimiter);
     app.use('/api/auth/password-reset', securityLimiter);
     app.use('/api/auth/reset-password', securityLimiter);
 }
