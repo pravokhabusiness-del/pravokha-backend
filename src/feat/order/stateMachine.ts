@@ -1,56 +1,35 @@
-import { OrderStatus, Role } from '../../shared/domain/types';;
-
-export interface StateTransition {
-    from: OrderStatus;
-    to: OrderStatus;
-    allowedRoles: Role[];
-    requiredFields?: string[];
-}
-
-export const ORDER_TRANSITIONS: StateTransition[] = [
-    // From PENDING
-    { from: OrderStatus.PENDING, to: OrderStatus.PROCESSING, allowedRoles: [Role.SUPER_ADMIN, Role.ADMIN, Role.SELLER] },
-    { from: OrderStatus.PENDING, to: OrderStatus.CANCELLED, allowedRoles: [Role.SUPER_ADMIN, Role.ADMIN, Role.CUSTOMER, Role.SELLER] },
-
-    // From PROCESSING
-    { from: OrderStatus.PROCESSING, to: OrderStatus.SHIPPED, allowedRoles: [Role.SUPER_ADMIN, Role.ADMIN, Role.SELLER], requiredFields: ['trackingNumber'] },
-    { from: OrderStatus.PROCESSING, to: OrderStatus.CANCELLED, allowedRoles: [Role.SUPER_ADMIN, Role.ADMIN, Role.SELLER] },
-    { from: OrderStatus.PROCESSING, to: OrderStatus.PENDING, allowedRoles: [Role.SUPER_ADMIN, Role.ADMIN, Role.SELLER] },
-
-    // From SHIPPED
-    { from: OrderStatus.SHIPPED, to: OrderStatus.DELIVERED, allowedRoles: [Role.SUPER_ADMIN, Role.ADMIN, Role.SELLER] },
-    { from: OrderStatus.SHIPPED, to: OrderStatus.CANCELLED, allowedRoles: [Role.SUPER_ADMIN, Role.ADMIN, Role.SELLER] },
-
-    // Terminal states: DELIVERED, CANCELLED
-];
+import { OrderStatus } from '../../shared/domain/types';
 
 /**
- * Validates if an order can transition from one state to another based on role.
+ * Fulfilment status changes allowed through the order status routes (whole-order and item-level),
+ * for every role. CANCELLED and REFUNDED are not listed: they go through their own flows
+ * (cancelOrder, refunds, returns), which apply their own rules.
+ *
+ * - DELIVERED can only follow a shipment (SHIPPED or OUT_FOR_DELIVERY), so a seller cannot
+ *   jump straight to DELIVERED and start the payout hold early.
+ * - DELIVERED is final here, so deliveredAt cannot be reset by moving an order back and forward.
+ * - OUT_FOR_DELIVERY -> SHIPPED records a failed delivery attempt and discards that attempt's OTP.
  */
-export const isValidTransition = (currentStatus: OrderStatus, newStatus: OrderStatus, role: Role): boolean => {
-    // SUPER_ADMIN can perform any transition
-    if (role === Role.SUPER_ADMIN) return true;
-
-    const transition = ORDER_TRANSITIONS.find(t =>
-        t.from === currentStatus &&
-        t.to === newStatus &&
-        t.allowedRoles.includes(role)
-    );
-
-    return !!transition;
+export const FULFILMENT_TRANSITIONS: Record<string, OrderStatus[]> = {
+    [OrderStatus.PENDING]: [OrderStatus.CONFIRMED, OrderStatus.PROCESSING],
+    [OrderStatus.CONFIRMED]: [OrderStatus.PROCESSING, OrderStatus.PACKED, OrderStatus.SHIPPED],
+    [OrderStatus.PROCESSING]: [OrderStatus.PACKED, OrderStatus.SHIPPED, OrderStatus.PENDING],
+    [OrderStatus.PACKED]: [OrderStatus.SHIPPED],
+    [OrderStatus.SHIPPED]: [OrderStatus.OUT_FOR_DELIVERY, OrderStatus.DELIVERED],
+    [OrderStatus.OUT_FOR_DELIVERY]: [OrderStatus.DELIVERED, OrderStatus.SHIPPED],
+    [OrderStatus.DELIVERED]: [],
+    [OrderStatus.CANCELLED]: [],
+    [OrderStatus.REFUNDED]: []
 };
 
-/**
- * Returns required fields for a specific transition.
- */
-export const getRequiredFieldsForTransition = (from: OrderStatus, to: OrderStatus): string[] => {
-    const transition = ORDER_TRANSITIONS.find(t => t.from === from && t.to === to);
-    return transition?.requiredFields || [];
+/** A known order status (case-insensitive), or null */
+export const normalizeOrderStatus = (status: unknown): OrderStatus | null => {
+    if (typeof status !== 'string') return null;
+    const value = status.trim().toUpperCase();
+    return (Object.values(OrderStatus) as string[]).includes(value) ? (value as OrderStatus) : null;
 };
 
-/**
- * Checks if a status is terminal.
- */
-export const isTerminalStatus = (status: OrderStatus): boolean => {
-    return status === OrderStatus.DELIVERED || status === OrderStatus.CANCELLED;
+export const isAllowedFulfilmentTransition = (from: unknown, to: OrderStatus): boolean => {
+    const current = normalizeOrderStatus(from);
+    return !!current && (FULFILMENT_TRANSITIONS[current] || []).includes(to);
 };

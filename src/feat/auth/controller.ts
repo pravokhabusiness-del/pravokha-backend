@@ -4,6 +4,7 @@ import { asyncHandler } from '../../utils/asyncHandler';
 import { GoogleAuthService } from './oauth.service';
 import { AuditService, AuditAction } from '../../shared/service/audit.service';
 import { Role } from '../../shared/domain/types';
+import { LoginPortalError, isLoginPortal } from './portal';
 
 export const register = asyncHandler(async (req: Request, res: Response) => {
     // Data is already validated by middleware
@@ -22,9 +23,48 @@ export const register = asyncHandler(async (req: Request, res: Response) => {
     res.status(201).json({ success: true, ...result });
 });
 
+/** Records a sign-in refused because the account's role does not belong to that sign-in page */
+async function auditWrongPortal(error: unknown) {
+    if (!(error instanceof LoginPortalError)) return;
+    await AuditService.logAction({
+        performedBy: error.userId,
+        performerRole: error.userRole as Role,
+        performerEmail: error.userEmail,
+        entity: 'User',
+        entityId: error.userId,
+        action: AuditAction.UNAUTHORIZED_ATTEMPT,
+        reason: `Sign-in refused: ${error.userRole} account used the ${error.portal} sign-in page`
+    }).catch(() => undefined);
+}
+
+export const registerSeller = asyncHandler(async (req: Request, res: Response) => {
+    // Validated by registerSellerSchema; any client-sent role is stripped and ignored
+    const { email, password, name, phoneNumber, storeName } = req.body;
+    const result = await AuthService.registerSeller({ email, password, name, phoneNumber, storeName });
+
+    await AuditService.logAction({
+        performedBy: result.user.id,
+        performerRole: result.user.role as Role,
+        performerEmail: result.user.email,
+        entity: 'User',
+        entityId: result.user.id,
+        action: AuditAction.CREATE,
+        reason: `New seller registered (store pending approval): ${email}`
+    });
+
+    res.status(201).json({ success: true, ...result });
+});
+
 export const login = asyncHandler(async (req: Request, res: Response) => {
-    // Data is already validated by middleware
-    const result = await AuthService.login(req.body);
+    // Data is already validated by middleware (including the optional portal)
+    const { email, password, portal } = req.body;
+    let result;
+    try {
+        result = await AuthService.login({ email, password } as any, portal);
+    } catch (error) {
+        await auditWrongPortal(error);
+        throw error;
+    }
 
     await AuditService.logAction({
         performedBy: result.user.id,
@@ -67,20 +107,29 @@ export const getMe = asyncHandler(async (req: any, res: Response) => {
 });
 
 export const googleLogin = asyncHandler(async (req: Request, res: Response) => {
-    const { idToken } = req.body;
-    if (!idToken) {
+    const { idToken, portal } = req.body;
+    if (!idToken || typeof idToken !== 'string') {
         return res.status(400).json({ success: false, message: 'Google ID token is required' });
+    }
+    if (portal !== undefined && !isLoginPortal(portal)) {
+        return res.status(400).json({ success: false, message: 'Invalid sign-in page' });
     }
 
     const googleData = await GoogleAuthService.verifyToken(idToken);
 
     // Ensure types match AuthService.googleLogin
-    const result = await AuthService.googleLogin({
-        googleId: googleData.googleId,
-        email: googleData.email,
-        name: googleData.name,
-        picture: googleData.picture
-    });
+    let result;
+    try {
+        result = await AuthService.googleLogin({
+            googleId: googleData.googleId,
+            email: googleData.email,
+            name: googleData.name,
+            picture: googleData.picture
+        }, portal);
+    } catch (error) {
+        await auditWrongPortal(error);
+        throw error;
+    }
 
     await AuditService.logAction({
         performedBy: result.user.id,

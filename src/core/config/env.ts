@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import { findInsecurePaymentSecrets } from './payment-secrets';
 
 dotenv.config();
 
@@ -27,13 +28,27 @@ if (!_env.success) {
     process.exit(1);
 }
 
+// In production, refuse to start with missing or insecure payment secrets (the schema
+// defaults above exist only for local development/tests). Only variable names are logged.
+const paymentSecretProblems = findInsecurePaymentSecrets(_env.data.NODE_ENV, process.env, {
+    RAZORPAY_KEY_ID: envSchema.shape.RAZORPAY_KEY_ID._def.defaultValue(),
+    RAZORPAY_KEY_SECRET: envSchema.shape.RAZORPAY_KEY_SECRET._def.defaultValue(),
+    RAZORPAY_WEBHOOK_SECRET: envSchema.shape.RAZORPAY_WEBHOOK_SECRET._def.defaultValue(),
+});
+if (paymentSecretProblems.length > 0) {
+    console.error('❌ Insecure payment configuration for production:', paymentSecretProblems.join('; '));
+    process.exit(1);
+}
+
 export const env = _env.data;
 
 export const config = {
     port: env.PORT,
     jwtSecret: env.JWT_SECRET,
     nodeEnv: env.NODE_ENV,
-    frontendUrl: env.FRONTEND_URL,
+    // Without a trailing slash: CORS compares it with the browser's Origin header exactly
+    // (which never ends in '/'), and links are built as `${frontendUrl}/...`
+    frontendUrl: env.FRONTEND_URL.replace(/\/+$/, ''),
     backendUrl: `http://localhost:${env.PORT}`, // Base URL for uploads
     email: {
         host: env.EMAIL_HOST,

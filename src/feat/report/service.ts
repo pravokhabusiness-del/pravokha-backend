@@ -1,5 +1,6 @@
 import { prisma } from '../../infra/database/client';
 import { Role } from '../../shared/domain/types';
+import { redactDeliveryOtp, redactSellerNotes } from '../order/delivery-otp';
 
 export class ReportService {
     static async generateOrdersReport(userId: string, role: Role, format: 'csv' | 'json' = 'json') {
@@ -15,14 +16,16 @@ export class ReportService {
             throw new Error('Unauthorized');
         }
 
-        const orders = await prisma.order.findMany({
+        const orderRows = await prisma.order.findMany({
             where,
             include: {
                 items: { include: { product: true } },
-                vendor: true
+                // Store identity only: never the seller's bank, PAN or GST details
+                vendor: { select: { id: true, storeName: true, slug: true } }
             },
             orderBy: { createdAt: 'desc' }
         });
+        const orders = orderRows.map(o => redactSellerNotes(redactDeliveryOtp(o), role));
 
         if (format === 'csv') {
             const header = 'Order ID,Date,Customer,Total,Vendor,Status\n';

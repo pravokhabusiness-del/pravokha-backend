@@ -4,6 +4,7 @@ import { Role } from '../../shared/domain/types';;
 import { asyncHandler } from '../../utils/asyncHandler';
 import { AuditService, AuditAction } from '../../shared/service/audit.service';
 import { PermissionService } from '../auth/permission.service';
+import { redactUser } from '../../shared/utils/sensitive-data';
 
 const prisma = new PrismaClient();
 
@@ -139,7 +140,7 @@ export const suspendUser = asyncHandler(async (req: Request, res: Response) => {
         adminUser.name || adminUser.email
     );
 
-    res.json({ success: true, message: 'User suspended', data: user });
+    res.json({ success: true, message: 'User suspended', data: redactUser(user) });
 });
 
 export const activateUser = asyncHandler(async (req: Request, res: Response) => {
@@ -168,7 +169,7 @@ export const activateUser = asyncHandler(async (req: Request, res: Response) => 
         ipAddress: req.ip
     });
 
-    res.json({ success: true, message: 'User activated', data: user });
+    res.json({ success: true, message: 'User activated', data: redactUser(user) });
 });
 
 // AUDIT LOGS

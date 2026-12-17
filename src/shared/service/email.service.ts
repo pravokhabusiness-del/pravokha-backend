@@ -10,6 +10,10 @@ export class EmailService {
         host: config.email.host,
         port: config.email.port,
         secure: config.email.port === 465, // true for 465, false for other ports
+        // Fail fast instead of nodemailer's minutes-long defaults when the SMTP server is unreachable
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 20_000,
         auth: {
             user: config.email.user,
             pass: config.email.pass,

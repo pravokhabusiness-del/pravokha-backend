@@ -4,37 +4,35 @@ import { prisma } from '../../infra/database/client';
 import { config } from '../../core/config/env';
 import { User } from '@prisma/client';
 import { Role } from '../../shared/domain/types';
+import { isAdmin } from '../../shared/utils/role.utils';
+import { LoginPortal, assertLoginPortal } from './portal';
 
 export class AuthService {
-    static async register(data: Omit<User, 'id' | 'createdAt' | 'updatedAt'> & { phoneNumber?: string }) {
+    static async register(data: { email: string; password: string; name: string; phoneNumber?: string }) {
         const existingUser = await prisma.user.findUnique({ where: { email: data.email } });
         if (existingUser) {
             throw { statusCode: 400, message: 'Email already exists' };
         }
 
-        let hashedPassword = null;
-        if (data.password) {
-            hashedPassword = await bcrypt.hash(data.password as string, 10);
-        }
+        const hashedPassword = await bcrypt.hash(data.password, 10);
 
-        const createData: any = {
-            ...data,
-            password: hashedPassword,
-        };
-        // make sure prisma property matches
-        if (data.phoneNumber) {
-            createData.phoneNumber = data.phoneNumber;
-        }
-
+        // SECURITY: Build creation data explicitly. Public registration always creates
+        // CUSTOMER accounts; seller/admin roles are granted only via the admin workflow.
         const user = await prisma.user.create({
-            data: createData,
+            data: {
+                email: data.email,
+                password: hashedPassword,
+                name: data.name,
+                ...(data.phoneNumber ? { phoneNumber: data.phoneNumber } : {}),
+                role: 'CUSTOMER',
+            },
         });
 
         const token = this.generateToken(user as any);
         return { user: { id: user.id, email: user.email, name: user.name, role: user.role }, token };
     }
 
-    static async login(data: Pick<User, 'email' | 'password'>) {
+    static async login(data: Pick<User, 'email' | 'password'>, portal?: LoginPortal | null) {
         const user = await prisma.user.findUnique({ where: { email: data.email } });
         if (!user) {
             console.warn('[AuthService.login] user not found for email', data.email);
@@ -57,12 +55,70 @@ export class AuthService {
             throw { statusCode: 401, message: 'Invalid credentials' };
         }
 
+        // Checked after the password, so the status of an account is never revealed without it
+        if (user.status?.toLowerCase() === 'deactivated') {
+            throw { statusCode: 403, message: 'This account has been deactivated. Contact support to restore it.' };
+        }
+
+        // Role-specific sign-in page: refuse (no token) when the account's real role does not belong there
+        assertLoginPortal(user, portal);
+
         const token = this.generateToken(user);
         return { user: { id: user.id, email: user.email, name: user.name, role: user.role }, token };
     }
 
-    static async googleLogin(googleData: { googleId: string, email: string | null | undefined, name?: string | null, picture?: string | null }) {
+    /**
+     * Public seller sign-up. The role is fixed here as SELLER (never taken from the request) and the
+     * store starts PENDING, exactly like a Super Admin promotion: until an administrator approves the
+     * seller, their products are forced to DRAFT and payouts are refused. Same password hashing and
+     * token as register().
+     */
+    static async registerSeller(data: { email: string; password: string; name: string; phoneNumber?: string; storeName: string }) {
+        const existingUser = await prisma.user.findUnique({ where: { email: data.email } });
+        if (existingUser) {
+            throw { statusCode: 400, message: 'Email already exists' };
+        }
+
+        const storeName = data.storeName.trim().replace(/\s+/g, ' ');
+        const slug = storeName.toLowerCase().replace(/[^\w ]+/g, '').trim().replace(/ +/g, '-');
+        if (!slug) {
+            throw { statusCode: 400, message: 'Store name must contain letters or digits' };
+        }
+        const taken = await prisma.vendor.findFirst({ where: { OR: [{ storeName }, { slug }] }, select: { id: true } });
+        if (taken) {
+            throw { statusCode: 400, message: 'This store name is already taken' };
+        }
+
+        const hashedPassword = await bcrypt.hash(data.password, 10);
+
+        const user = await prisma.$transaction(async (tx) => {
+            const created = await tx.user.create({
+                data: {
+                    email: data.email,
+                    password: hashedPassword,
+                    name: data.name,
+                    ...(data.phoneNumber ? { phoneNumber: data.phoneNumber } : {}),
+                    role: Role.SELLER,
+                },
+            });
+            await tx.vendor.create({
+                data: { ownerId: created.id, storeName, slug, status: 'PENDING' },
+                select: { id: true }
+            });
+            return created;
+        });
+
+        const token = this.generateToken(user as any);
+        return { user: { id: user.id, email: user.email, name: user.name, role: user.role }, token };
+    }
+
+    static async googleLogin(googleData: { googleId: string, email: string | null | undefined, name?: string | null, picture?: string | null }, portal?: LoginPortal | null) {
         const { googleId, email, name, picture } = googleData;
+
+        // Google sign-in is offered on the customer page (and the original /auth page) only
+        if (portal && portal !== 'customer') {
+            throw { statusCode: 400, message: 'Google sign-in is only available on the customer sign-in page' };
+        }
 
         if (!email) {
             throw { statusCode: 400, message: 'Email is required from Google' };
@@ -76,6 +132,11 @@ export class AuthService {
             user = await prisma.user.findUnique({ where: { email } });
 
             if (user) {
+                // SECURITY: Never auto-link Google to privileged accounts
+                if (isAdmin(user.role)) {
+                    throw { statusCode: 403, message: 'Google sign-in is not available for this account. Please log in with your email and password.' };
+                }
+
                 // Link account if email matches
                 user = await prisma.user.update({
                     where: { id: user.id },
@@ -95,6 +156,12 @@ export class AuthService {
                 });
             }
         }
+
+        if (user.status?.toLowerCase() === 'deactivated') {
+            throw { statusCode: 403, message: 'This account has been deactivated. Contact support to restore it.' };
+        }
+
+        assertLoginPortal(user, portal);
 
         const token = this.generateToken(user as any);
         return {
