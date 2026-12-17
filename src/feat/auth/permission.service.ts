@@ -111,6 +111,8 @@ export class PermissionService {
                 return false; // Reserved for SUPER_ADMIN only (handled in canPerform)
             case 'ISSUE_REFUND':
                 return permissions.canIssueRefunds;
+            case 'CONFIRM_COD_COLLECTION': // Recording Cash on Delivery money as received
+                return permissions.canManageFinancials;
             case 'APPROVE_PAYOUT':
                 return permissions.canApprovePayouts;
             case 'VIEW_FINANCIALS':

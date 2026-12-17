@@ -1,10 +1,12 @@
 import { NextFunction, Request, Response } from 'express';
+import { redactDeliveryOtp, redactSellerNotes } from './delivery-otp';
 import { OrderService } from './service';
 import { createOrderSchema } from './schema';
-import { Role } from '../../shared/domain/types';
+import { Role, OrderStatus, PaymentStatus } from '../../shared/domain/types';
 import { isSeller } from '../../shared/utils/role.utils';
 import { prisma } from '../../infra/database/client';
 import { ShippingService } from '../../services/ShippingService';
+import { RazorpayService } from '../payment/razorpay.service';
 
 export class OrderController {
     static async createOrder(req: Request, res: Response, next: NextFunction) {
@@ -12,11 +14,32 @@ export class OrderController {
             // Validation
             const validatedData = createOrderSchema.parse(req.body);
 
+            // SECURITY: order and payment state are never taken from the client. This endpoint only
+            // creates Cash-on-Delivery orders (status PENDING, payment UNPAID); online payments are
+            // created via /payments/create-razorpay-order and marked paid only after server-side verification.
+            const {
+                status: _clientStatus,
+                paymentStatus: _clientPaymentStatus,
+                paymentMethod: requestedMethod,
+                stripeIntentId: _clientIntentId,
+                ...orderInput
+            } = validatedData;
+
+            if (requestedMethod && requestedMethod.toUpperCase() !== 'COD') {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Online payments must be started from checkout; this endpoint only creates Cash on Delivery orders.'
+                });
+            }
+
             // User ID from Auth Middleware
             const userId = (req as any).user?.id;
 
             const result = await OrderService.createOrder({
-                ...validatedData,
+                ...orderInput,
+                paymentMethod: 'COD',
+                status: OrderStatus.PENDING,
+                paymentStatus: PaymentStatus.UNPAID,
                 userId,
                 // Ensure customer details are passed if not in body (optional fallback)
                 customerName: validatedData.customerName || (req as any).user?.name || 'Guest',
@@ -39,7 +62,8 @@ export class OrderController {
             const { id } = req.params;
             const user = (req as any).user;
 
-            const order = await OrderService.getOrderById(id, user.id, user.role);
+            const rawOrder = await OrderService.getOrderById(id, user.id, user.role);
+            const order = redactSellerNotes(redactDeliveryOtp(rawOrder, { userId: user.id, role: user.role }), user.role);
 
             if (!order) {
                 return res.status(404).json({
@@ -73,7 +97,7 @@ export class OrderController {
                 vendorId = vendor?.id;
             }
 
-            const { orders, total } = await OrderService.listOrders(user.id, user.role, {
+            const { orders: rawOrders, total } = await OrderService.listOrders(user.id, user.role, {
                 page,
                 limit,
                 type: type as string,
@@ -82,6 +106,8 @@ export class OrderController {
                 after: after as string,
                 vendorId: vendorId // Added vendorId filtering
             });
+
+            const orders = rawOrders.map((o: any) => redactSellerNotes(redactDeliveryOtp(o), user.role));
 
             res.status(200).json({
                 success: true,
@@ -123,7 +149,7 @@ export class OrderController {
             res.status(200).json({
                 success: true,
                 message: 'Order cancelled successfully',
-                data: order,
+                data: redactSellerNotes(redactDeliveryOtp(order, { userId: user.id, role: user.role }), user.role),
             });
         } catch (error) {
             next(error);
@@ -133,7 +159,7 @@ export class OrderController {
     static async updateStatus(req: Request, res: Response, next: NextFunction) {
         try {
             const { id } = req.params;
-            const { status, trackingNumber, trackingCarrier, trackingUpdates, version, packingNotes } = req.body;
+            const { status, trackingNumber, trackingCarrier, shippingMethod, deliveryReference, version, packingNotes, otp } = req.body;
             const user = (req as any).user;
 
             const order = await OrderService.updateOrderStatus(id, status, {
@@ -141,27 +167,40 @@ export class OrderController {
                 role: user.role,
                 trackingNumber,
                 trackingCarrier,
+                shippingMethod,
+                deliveryReference,
                 packingNotes,
-                version: version !== undefined ? parseInt(version.toString()) : undefined
+                version: version !== undefined ? parseInt(version.toString()) : undefined,
+                otp
             });
 
             res.status(200).json({
                 success: true,
-                message: 'Order status updated successfully',
-                data: order,
+                message: status === undefined || status === null || status === '' ? 'Order notes saved' : 'Order status updated successfully',
+                data: redactDeliveryOtp(order, { userId: user.id, role: user.role }),
             });
         } catch (error: any) {
-            if (error.message.includes('Concurrency conflict')) {
-                return res.status(409).json({ success: false, message: error.message });
-            }
-            if (error.message.includes('Unauthorized') || error.message.includes('Forbidden')) {
-                return res.status(403).json({ success: false, message: error.message });
-            }
-            if (error.message.includes('Invalid status transition') || error.message.includes('Required field missing')) {
-                return res.status(400).json({ success: false, message: error.message });
-            }
+            if (OrderController.sendStatusUpdateError(res, error)) return;
             next(error);
         }
+    }
+
+    /** Maps known status-update failures to 4xx responses; returns false for anything else */
+    private static sendStatusUpdateError(res: Response, error: any): boolean {
+        const message = String(error?.message || '');
+        if (message.includes('Concurrency conflict')) {
+            res.status(409).json({ success: false, message });
+        } else if (message.includes('Unauthorized') || message.includes('Forbidden')) {
+            res.status(403).json({ success: false, message });
+        } else if (message.includes('Invalid status transition') || message.includes('Required field missing') ||
+            message.includes('Invalid shipment details') || message.includes('Invalid notes')) {
+            res.status(400).json({ success: false, message });
+        } else if (message.includes('OTP')) {
+            res.status(400).json({ success: false, code: 'DELIVERY_OTP_INVALID', message });
+        } else {
+            return false;
+        }
+        return true;
     }
 
     static async calculateShipping(req: Request, res: Response, next: NextFunction) {
@@ -185,28 +224,28 @@ export class OrderController {
     static async ship(req: Request, res: Response, next: NextFunction) {
         try {
             const { id } = req.params;
-            const { trackingNumber, trackingCarrier, version } = req.body;
+            const { trackingNumber, trackingCarrier, shippingMethod, deliveryReference, version } = req.body;
             const user = (req as any).user;
 
-            // In multi-vendor, ship is for a specific order (which is per vendor anyway)
-            const vendor = await prisma.vendor.findUnique({ where: { ownerId: user.id } });
-
-            const order = await OrderService.markOrderAsShipped(id, {
-                vendorId: vendor?.id || '', // Use vendorId instead of sellerId
+            // Acts as the requesting user, so sellers are limited to their own orders and admins
+            // need the order-management permission (same checks as the status route)
+            const order = await OrderService.updateOrderStatus(id, OrderStatus.SHIPPED, {
+                userId: user.id,
+                role: user.role,
                 trackingNumber,
                 trackingCarrier,
+                shippingMethod,
+                deliveryReference,
                 version: version !== undefined ? parseInt(version.toString()) : undefined
             });
 
             res.status(200).json({
                 success: true,
                 message: 'Order marked as shipped successfully',
-                data: order,
+                data: redactDeliveryOtp(order, { userId: user.id, role: user.role }),
             });
         } catch (error: any) {
-            if (error.message.includes('Concurrency conflict')) {
-                return res.status(409).json({ success: false, message: error.message });
-            }
+            if (OrderController.sendStatusUpdateError(res, error)) return;
             next(error);
         }
     }
@@ -249,17 +288,20 @@ export class OrderController {
             const { amount, reason, restoreInventory } = req.body;
             const user = (req as any).user;
 
-            const updatedOrder = await OrderService.refundOrder(id, user.id, user.role, {
-                amount: amount ? parseFloat(amount) : undefined,
+            const parsedAmount = amount !== undefined && amount !== null && amount !== '' ? Number(amount) : undefined;
+            if (parsedAmount !== undefined && !Number.isFinite(parsedAmount)) {
+                return res.status(400).json({ success: false, message: 'Invalid refund amount' });
+            }
+
+            const { order, refund } = await OrderService.refundOrder(id, user.id, user.role, {
+                amount: parsedAmount,
                 reason,
                 restoreInventory: restoreInventory === true || restoreInventory === 'true'
             });
 
-            res.status(200).json({
-                success: true,
-                message: 'Refund processed successfully.',
-                data: updatedOrder
-            });
+            // Never report an unconfirmed refund as processed
+            const { httpStatus, body } = RazorpayService.refundHttpResponse(refund, redactDeliveryOtp(order));
+            res.status(httpStatus).json(body);
         } catch (error) {
             next(error);
         }
@@ -284,20 +326,24 @@ export class OrderController {
         try {
             const { id: orderId, itemId } = req.params;
             const user = (req as any).user;
-            const { status, trackingNumber, trackingCarrier } = req.body;
+            const { status, trackingNumber, trackingCarrier, shippingMethod, deliveryReference, otp } = req.body;
 
             const updatedItem = await OrderService.updateItemStatus(orderId, itemId, user.id, user.role, {
                 status,
                 trackingNumber,
-                trackingCarrier
+                trackingCarrier,
+                shippingMethod,
+                deliveryReference,
+                otp
             });
 
             res.status(200).json({
                 success: true,
                 message: 'Item status updated successfully',
-                data: updatedItem
+                data: redactDeliveryOtp(updatedItem)
             });
         } catch (error) {
+            if (OrderController.sendStatusUpdateError(res, error)) return;
             next(error);
         }
     }

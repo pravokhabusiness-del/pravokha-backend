@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { prisma } from '../../infra/database/client';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { Role } from '../../shared/domain/types';
-import { isCustomer } from '../../shared/utils/role.utils';
+import { isAdmin, isCustomer } from '../../shared/utils/role.utils';
 import { z } from 'zod';
 
 const contactUsSchema = z.object({
@@ -142,7 +142,8 @@ export class SupportController {
             return res.status(404).json({ success: false, message: 'Ticket not found or access denied' });
         }
         const messages = await prisma.ticketMessage.findMany({
-            where: { ticketId: id, ...(isCustomer(user.role) ? { isInternal: false } : {}) },
+            // Internal staff notes are for ADMIN/SUPER_ADMIN only; a seller who owns the ticket must not see them
+            where: { ticketId: id, ...(isAdmin(user.role) ? {} : { isInternal: false }) },
             include: { sender: { select: { name: true, avatarUrl: true } } },
             orderBy: { createdAt: 'asc' }
         });
@@ -162,10 +163,11 @@ export class SupportController {
                 ticketId: id,
                 senderId: user.id,
                 message,
-                isInternal: user.role !== Role.CUSTOMER ? (isInternal || false) : false
+                // Only staff write internal notes; the ticket owner (customer or seller) never does
+                isInternal: isAdmin(user.role) ? (isInternal === true) : false
             }
         });
-        const newStatus = user.role !== Role.CUSTOMER ? 'AWAITING_USER' : 'UNDER_REVIEW';
+        const newStatus = isAdmin(user.role) ? 'AWAITING_USER' : 'UNDER_REVIEW';
         await prisma.supportTicket.update({ where: { id }, data: { status: newStatus, updatedAt: new Date() } });
         res.json({ success: true, message: newMessage });
     });
@@ -242,7 +244,7 @@ export class SupportController {
             return res.status(404).json({ success: false, message: 'Conversation not found or access denied' });
         }
         const newMessage = await prisma.supportMessage.create({
-            data: { conversationId: id, userId: user.id, message, isAdmin: user.role !== Role.CUSTOMER }
+            data: { conversationId: id, userId: user.id, message, isAdmin: isAdmin(user.role) }
         });
         await prisma.supportConversation.update({ where: { id }, data: { lastMessageAt: new Date() } });
         res.json({ success: true, message: newMessage });

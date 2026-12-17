@@ -1,6 +1,5 @@
 import { marketplaceEmitter, MARKETPLACE_EVENTS, OrderStatusChangedEvent } from '../util/events';
 import { prisma } from '../../infra/database/client';
-import { ShippingService } from '../../feat/order/shipping.service';
 import { OrderStatus } from '../../shared/types/enums';
 
 export const registerMarketplaceListeners = () => {
@@ -11,28 +10,12 @@ export const registerMarketplaceListeners = () => {
         const { orderId, newStatus } = event;
 
         try {
-            // A. Post-Shipped: Auto-assign AWB if missing
-            if (newStatus === OrderStatus.SHIPPED) {
-                await ShippingService.autoAssignAwb(orderId);
-            }
+            // A. Shipped: sellers use their own courier or deliver it themselves. The seller's
+            // carrier and tracking number (or self-delivery reference) are required and stored by
+            // OrderService.updateOrderStatus; nothing is generated or assigned here.
 
-            // B. Out for Delivery: Generate OTP
-            if (newStatus === OrderStatus.OUT_FOR_DELIVERY) {
-                const otp = Math.floor(100000 + Math.random() * 900000).toString();
-                const expiry = new Date();
-                expiry.setHours(expiry.getHours() + 24); // 24 hour expiry
-
-                await prisma.order.update({
-                    where: { id: orderId },
-                    data: {
-                        deliveryOtp: otp,
-                        otpExpiresAt: expiry
-                    }
-                });
-
-                console.log(`[MarketplaceListeners] Generated delivery OTP for order ${orderId}: ${otp}`);
-                // In real world, send SMS/Email here
-            }
+            // B. Out for Delivery: the delivery OTP is generated in the same transaction as the
+            // status change (OrderService.updateOrderStatus) and shown only to the customer.
 
             // C. Delivered: Perform final financial settlement (simulation)
             if (newStatus === OrderStatus.DELIVERED) {

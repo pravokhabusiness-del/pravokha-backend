@@ -153,6 +153,15 @@ describe('Role-specific sign-in pages', () => {
         expect(res.status).toBe(403);
         expect(res.body.token).toBeUndefined();
     });
+
+    it('a deactivated account is refused before the page check', async () => {
+        mockDb.users[0].status = 'deactivated';
+
+        const res = await login({ email: emailOf('CUSTOMER'), password: PASSWORD, portal: 'customer' });
+
+        expect(res.status).toBe(403);
+        expect(res.body.message).toMatch(/deactivated/);
+    });
 });
 
 describe('Google sign-in and sign-in pages', () => {

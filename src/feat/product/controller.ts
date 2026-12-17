@@ -217,7 +217,7 @@ export const verifyProduct = asyncHandler(async (req: Request, res: Response) =>
         verifiedBy: user!.id,
         verifiedAt: new Date(),
         adminNotes: notes
-    });
+    }, { adminAction: 'APPROVE_PRODUCT' }); // Already authorised by canApproveProducts above
 
     await AuditService.logAction({
         performedBy: user!.id,

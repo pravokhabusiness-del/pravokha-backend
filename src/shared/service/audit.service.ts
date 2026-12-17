@@ -18,7 +18,8 @@ export class AuditService {
      * Generic logging function
      */
     static async logAction(params: {
-        performedBy: string;
+        /** A real user id, or null for an automated (system) action; it is a foreign key to users */
+        performedBy: string | null;
         performerRole: Role;
         performerEmail?: string;
         action: string;
@@ -38,7 +39,8 @@ export class AuditService {
                     action: params.action,
                     entity: params.entity,
                     entityId: params.entityId,
-                    changes: params.changes ? JSON.parse(JSON.stringify(params.changes)) : undefined,
+                    // AuditLog.changes is a text column: store the JSON string, not an object
+                    changes: params.changes ? JSON.stringify(params.changes) : undefined,
                     reason: params.reason,
                     ipAddress: params.ipAddress,
                     userAgent: params.userAgent

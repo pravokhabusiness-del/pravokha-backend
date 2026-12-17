@@ -54,6 +54,11 @@ export const authenticate = async (req: AuthRequest, res: Response, next: NextFu
             return res.status(401).json({ message: 'User not found' });
         }
 
+        // A deactivated account is fully locked out, including sessions issued before deactivation
+        if (user.status?.toLowerCase() === 'deactivated') {
+            return res.status(401).json({ success: false, code: 'ACCOUNT_DEACTIVATED', message: 'This account has been deactivated' });
+        }
+
         req.user = {
             id: user.id,
             email: user.email,
@@ -104,7 +109,8 @@ export const optionalAuthenticate = async (req: AuthRequest, res: Response, next
             }
         });
 
-        if (user) {
+        // A deactivated account browses as an anonymous visitor
+        if (user && user.status?.toLowerCase() !== 'deactivated') {
             req.user = {
                 id: user.id,
                 email: user.email,

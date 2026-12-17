@@ -55,6 +55,11 @@ export class AuthService {
             throw { statusCode: 401, message: 'Invalid credentials' };
         }
 
+        // Checked after the password, so the status of an account is never revealed without it
+        if (user.status?.toLowerCase() === 'deactivated') {
+            throw { statusCode: 403, message: 'This account has been deactivated. Contact support to restore it.' };
+        }
+
         // Role-specific sign-in page: refuse (no token) when the account's real role does not belong there
         assertLoginPortal(user, portal);
 
@@ -150,6 +155,10 @@ export class AuthService {
                     }
                 });
             }
+        }
+
+        if (user.status?.toLowerCase() === 'deactivated') {
+            throw { statusCode: 403, message: 'This account has been deactivated. Contact support to restore it.' };
         }
 
         assertLoginPortal(user, portal);

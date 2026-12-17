@@ -145,9 +145,9 @@ export class ProductService {
             if (!category) {
                 throw { statusCode: 400, message: "Category not found" };
             }
-            if (!category.parentId) {
-                throw { statusCode: 400, message: "Products can only be published to subcategories, not top-level categories." };
-            }
+            // if (!category.parentId) {
+            //     throw { statusCode: 400, message: "Products can only be published to subcategories, not top-level categories." };
+            // }
         }
 
         // Fetch Vendor record for this user
@@ -194,7 +194,8 @@ export class ProductService {
                     }
                 },
                 category: true,
-                vendor: true
+                // Store identity only, as on the public product endpoints (no bank/PAN/GST)
+                vendor: { select: { id: true, storeName: true, slug: true, logoUrl: true, bannerUrl: true, rating: true, reviewCount: true } }
             }
         });
         return this.transformProduct(newProduct);
@@ -561,7 +562,16 @@ export class ProductService {
         return this.transformProduct(product);
     }
 
-    static async updateProduct(id: string, user: { id: string; role: Role }, data: any) {
+    /**
+     * @param options.adminAction Permission an ADMIN needs to update another vendor's product
+     *        (defaults to UPDATE_PRODUCT, i.e. canEditAnyProduct). SUPER_ADMIN is always allowed.
+     */
+    static async updateProduct(
+        id: string,
+        user: { id: string; role: Role },
+        data: any,
+        options: { adminAction?: 'UPDATE_PRODUCT' | 'APPROVE_PRODUCT' } = {}
+    ) {
         const product = await prisma.product.findUnique({
             where: { id },
             select: { id: true, vendorId: true, status: true, deletedAt: true, categoryId: true }
@@ -574,11 +584,30 @@ export class ProductService {
         const isPlatformAdmin = isSuperAdmin(user.role) || isAdmin(user.role);
         const vendor = await prisma.vendor.findUnique({ where: { ownerId: user.id } });
 
-        if (!isPlatformAdmin && (!vendor || product.vendorId !== vendor.id)) {
+        const isOwner = !!vendor && product.vendorId === vendor.id;
+
+        if (!isPlatformAdmin && !isOwner) {
             throw {
                 statusCode: 403,
                 message: 'Forbidden: You can only update your own products'
             };
+        }
+
+        // An ADMIN (not SUPER_ADMIN) editing another vendor's product needs the granular permission
+        if (isPlatformAdmin && !isOwner && !isSuperAdmin(user.role)) {
+            const canEditAny = await PermissionService.canPerform(
+                user.id,
+                user.role,
+                options.adminAction || 'UPDATE_PRODUCT',
+                'PRODUCT',
+                product.vendorId
+            );
+            if (!canEditAny) {
+                throw {
+                    statusCode: 403,
+                    message: "Forbidden: You do not have permission to edit other sellers' products"
+                };
+            }
         }
 
         const mappedData = this.mapProductData(data);

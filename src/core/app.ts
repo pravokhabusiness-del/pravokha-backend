@@ -53,6 +53,9 @@ if (config.nodeEnv === 'production') {
 
             const isAllowed =
                 origin === config.frontendUrl ||
+                // The production site is served from both the apex and the www domain
+                origin === 'https://pravokha.com' ||
+                origin === 'https://www.pravokha.com' ||
                 origin === 'https://jocular-kelpie-cc3630.netlify.app' ||
                 /--jocular-kelpie-cc3630\.netlify\.app$/.test(origin) ||
                 origin.startsWith('http://localhost:') ||

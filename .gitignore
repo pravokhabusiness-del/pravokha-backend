@@ -27,3 +27,25 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Pravokha local recovery and sensitive data
+*.db
+*.db-*
+*.sql
+# ...except Prisma migrations, which must be committed
+!prisma/migrations/*/migration.sql
+# ...and the archived historical migrations (kept for history only; never run)
+!prisma/migrations_archive/*/migration.sql
+!prisma/migrations_archive/add-seller-to-order-items.sql
+*recovery-export.json
+*backup*
+uploads/*
+!uploads/.gitkeep
+
+# Private certificates and uploaded files
+certs/
+private-uploads/
+
+# Local recovery and backup files
+*.bak
+*.before-*

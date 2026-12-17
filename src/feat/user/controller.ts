@@ -3,7 +3,16 @@ import { prisma } from '../../infra/database/client';
 import { asyncHandler } from '../../utils/asyncHandler';
 import { PermissionService } from '../auth/permission.service';
 import { AuditService } from '../../shared/service/audit.service';
-import { Role } from '../../shared/domain/types';
+import { Role, PayoutStatus } from '../../shared/domain/types';
+import { redactUser, redactVendor, maskAccountNumber, accountNumberLast4, isMaskedAccountNumber } from '../../shared/utils/sensitive-data';
+import { verificationResetFor } from '../payout/details.service';
+
+/** Thrown inside the vendor-settings transaction to return a specific status */
+class VendorSettingsError extends Error {
+    constructor(public statusCode: number, public code: string, message: string) {
+        super(message);
+    }
+}
 
 export class UserController {
     // 1. Profile Management
@@ -23,7 +32,8 @@ export class UserController {
             return res.status(404).json({ success: false, message: 'User not found' });
         }
 
-        const { password: _, ...userResponse } = userData;
+        // Never returns the password hash, reset token or the full bank account number
+        const userResponse = redactUser(userData);
 
         res.json({
             success: true,
@@ -94,8 +104,8 @@ export class UserController {
             });
         }
 
-        const { password, ...safeUser } = user;
-        res.json({ success: true, user: safeUser });
+        // Password hash and reset token removed; bank account number masked
+        res.json({ success: true, user: redactUser(user) });
     });
 
     static updateProfile = asyncHandler(async (req: Request, res: Response) => {
@@ -113,8 +123,7 @@ export class UserController {
                 data: updateData,
             });
 
-            const { password: _, ...userResponse } = updatedUser;
-            res.json({ success: true, user: userResponse });
+            res.json({ success: true, user: redactUser(updatedUser) });
         } catch (error: any) {
             console.error(`[UserController] Prisma Update Error for ${userId}:`, error);
             res.status(500).json({
@@ -150,7 +159,9 @@ export class UserController {
                 storeBannerUrl: vendor.bannerUrl || "",
                 gst: vendor.gstNumber || "",
                 pan: vendor.panNumber || "",
-                bankAccount: vendor.bankAccountNumber || "",
+                // Masked: the full number is never sent back. Saving the masked value leaves it unchanged.
+                bankAccount: maskAccountNumber(vendor.bankAccountNumber) || "",
+                bankAccountLast4: accountNumberLast4(vendor.bankAccountNumber),
                 ifsc: vendor.bankIfscCode || "",
                 beneficiaryName: vendor.beneficiaryName || "",
                 autoConfirm: vendor.autoConfirm ?? true,
@@ -202,10 +213,13 @@ export class UserController {
         if (supportPhone !== undefined) vendorUpdates.supportPhone = supportPhone;
         if (gstNumber !== undefined) vendorUpdates.gstNumber = gstNumber;
         if (panNumber !== undefined) vendorUpdates.panNumber = panNumber;
-        if (bankAccountNumber !== undefined) vendorUpdates.bankAccountNumber = bankAccountNumber;
-        if (bankIfscCode !== undefined) vendorUpdates.bankIfscCode = bankIfscCode;
-        if (beneficiaryName !== undefined) vendorUpdates.beneficiaryName = beneficiaryName;
-        if (bankName !== undefined) vendorUpdates.bankName = bankName;
+        // Bank details are applied separately below: the masked account number this API returns is
+        // never saved over the real one, and real changes are blocked during open payouts and audited.
+        const requestedBank: Record<string, string | null> = {};
+        if (bankAccountNumber !== undefined && !isMaskedAccountNumber(bankAccountNumber)) requestedBank.bankAccountNumber = bankAccountNumber;
+        if (bankIfscCode !== undefined) requestedBank.bankIfscCode = bankIfscCode;
+        if (beneficiaryName !== undefined) requestedBank.beneficiaryName = beneficiaryName;
+        if (bankName !== undefined) requestedBank.bankName = bankName;
         if (businessAddress !== undefined) vendorUpdates.businessAddress = businessAddress;
         if (autoConfirm !== undefined) vendorUpdates.autoConfirm = autoConfirm;
         if (vacationMode !== undefined) vendorUpdates.vacationMode = vacationMode;
@@ -228,11 +242,55 @@ export class UserController {
             }
 
             const result = await prisma.$transaction(async (tx) => {
+                // Lock the seller's vendor row first. Payout requests take the same lock, so a bank
+                // change and a payout request for this seller cannot interleave.
+                await tx.$queryRaw`SELECT id FROM vendors WHERE owner_id = ${userId} FOR UPDATE`;
+                const current = await tx.vendor.findUnique({ where: { ownerId: userId } });
+
+                // Only fields whose value actually changes count as a bank-detail change
+                const bankChanges: Record<string, { before: string | null; after: string | null }> = {};
+                for (const [field, value] of Object.entries(requestedBank)) {
+                    const before = ((current as any)?.[field] ?? null) as string | null;
+                    const after = value ?? null;
+                    if (before !== after) {
+                        bankChanges[field] = { before, after };
+                        vendorUpdates[field] = after;
+                    }
+                }
+
+                // Only exception to the payout lock: adding a bank account number or IFSC that is
+                // currently empty. A Super Admin can reserve a payout for a seller with no payout
+                // details, and it cannot be marked paid until both are on file. Replacing or removing
+                // them, and any beneficiaryName/bankName change, stay blocked during an open payout.
+                const isBlank = (v: string | null) => typeof v !== 'string' || v.trim() === '';
+                const addsMissingPayoutDetail = (field: string, change: { before: string | null; after: string | null }) =>
+                    (field === 'bankAccountNumber' || field === 'bankIfscCode') && isBlank(change.before) && !isBlank(change.after);
+                const lockedByOpenPayout = Object.entries(bankChanges)
+                    .some(([field, change]) => !addsMissingPayoutDetail(field, change));
+                if (current && lockedByOpenPayout) {
+                    const openPayout = await tx.payout.findFirst({
+                        where: { vendorId: current.id, status: { in: [PayoutStatus.PENDING, PayoutStatus.PROCESSING] } },
+                        select: { id: true }
+                    });
+                    if (openPayout) {
+                        throw new VendorSettingsError(409, 'PAYOUT_IN_PROGRESS',
+                            'Bank details cannot be changed while a payout is pending or processing. ' +
+                            'Wait until the payout is completed or rejected, or contact support.');
+                    }
+                }
+
+                // Changed bank details must be verified again by a Super Admin before a payout can be
+                // marked paid to them (same rule as the payout-details endpoint)
+                const verificationBefore = (current as any)?.payoutDetailsStatus ?? null;
+                if (current && Object.keys(bankChanges).length > 0) {
+                    Object.assign(vendorUpdates, verificationResetFor({ ...current, ...vendorUpdates }));
+                }
+
                 if (Object.keys(userUpdates).length > 0) {
                     await tx.user.update({ where: { id: userId }, data: userUpdates });
                 }
 
-                return await tx.vendor.upsert({
+                const vendor = await tx.vendor.upsert({
                     where: { ownerId: userId },
                     update: vendorUpdates,
                     create: {
@@ -247,11 +305,44 @@ export class UserController {
                         status: 'PENDING'
                     }
                 });
+
+                // Audit every bank-detail change in the same transaction, so a change is never
+                // saved without its record. Account numbers are recorded masked only.
+                if (Object.keys(bankChanges).length > 0) {
+                    const audited: Record<string, { before: string | null; after: string | null }> = {};
+                    for (const [field, change] of Object.entries(bankChanges)) {
+                        audited[field] = field === 'bankAccountNumber'
+                            ? { before: maskAccountNumber(change.before), after: maskAccountNumber(change.after) }
+                            : change;
+                    }
+                    await tx.auditLog.create({
+                        data: {
+                            performedBy: user.id,
+                            performerRole: user.role,
+                            performerEmail: user.email,
+                            action: 'UPDATE_BANK_DETAILS',
+                            entity: 'Vendor',
+                            entityId: vendor.id,
+                            changes: JSON.stringify({
+                                ...audited,
+                                verification: { before: verificationBefore, after: vendorUpdates.payoutDetailsStatus ?? verificationBefore }
+                            }),
+                            reason: 'Seller updated bank details',
+                            ipAddress: req.ip,
+                            userAgent: req.get('user-agent')
+                        }
+                    });
+                }
+
+                return vendor;
             });
 
             console.log('[updateVendorSettings] Update/Upsert successful');
-            res.json({ success: true, settings: result });
+            res.json({ success: true, settings: redactVendor(result) });
         } catch (error: any) {
+            if (error instanceof VendorSettingsError) {
+                return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
+            }
             console.error('[updateVendorSettings] Fatal Error:', {
                 userId,
                 message: error.message,
@@ -362,7 +453,71 @@ export class UserController {
             prisma.user.count({ where })
         ]);
 
-        res.json({ success: true, users, count });
+        res.json({ success: true, users: users.map(u => redactUser(u)), count });
+    });
+
+    /**
+     * An administrator deactivates their OWN account (the "Terminate account" action in settings).
+     * This is a soft, reversible lockout, not a deletion: the user row and every order, payment,
+     * payout and audit record are kept. status 'deactivated' blocks login and every authenticated
+     * request; another administrator can restore the account by setting its status back to 'active'.
+     * The last active Super Admin cannot deactivate themselves (nobody could administer the platform).
+     */
+    static deactivateOwnAccount = asyncHandler(async (req: Request, res: Response) => {
+        const actor = (req as any).user;
+        const confirmEmail = typeof req.body?.confirmEmail === 'string' ? req.body.confirmEmail.trim().toLowerCase() : '';
+        if (!confirmEmail || confirmEmail !== String(actor.email || '').trim().toLowerCase()) {
+            return res.status(400).json({ success: false, code: 'CONFIRMATION_MISMATCH', message: 'Type your account email exactly to confirm' });
+        }
+
+        try {
+            const user = await prisma.$transaction(async (tx) => {
+                if (actor.role === Role.SUPER_ADMIN) {
+                    // Lock the Super Admin rows so two Super Admins cannot both deactivate at once
+                    const superAdmins = await tx.$queryRaw<{ id: string; status: string }[]>`SELECT id, status FROM users WHERE role = ${Role.SUPER_ADMIN} FOR UPDATE`;
+                    const othersActive = superAdmins.filter(u => u.id !== actor.id && String(u.status).toLowerCase() === 'active');
+                    if (othersActive.length === 0) {
+                        throw new VendorSettingsError(409, 'LAST_SUPER_ADMIN',
+                            'You are the only active Super Admin. Make another account Super Admin before deactivating this one.');
+                    }
+                }
+
+                const updated = await tx.user.update({
+                    where: { id: actor.id },
+                    data: {
+                        status: 'deactivated',
+                        suspendedBy: actor.id,
+                        suspendedAt: new Date(),
+                        suspensionReason: 'Account deactivated by its owner',
+                        suspensionExpiresAt: null
+                    }
+                });
+
+                // Recorded in the same transaction: the deactivation is never saved without its audit entry
+                await tx.auditLog.create({
+                    data: {
+                        performedBy: actor.id,
+                        performerRole: actor.role,
+                        performerEmail: actor.email,
+                        action: 'DEACTIVATE_OWN_ACCOUNT',
+                        entity: 'User',
+                        entityId: actor.id,
+                        changes: JSON.stringify({ status: 'deactivated' }),
+                        reason: 'Account deactivated by its owner',
+                        ipAddress: req.ip,
+                        userAgent: req.get('user-agent')?.slice(0, 191)
+                    }
+                });
+                return updated;
+            });
+
+            res.json({ success: true, message: 'Your account has been deactivated', user: redactUser(user) });
+        } catch (error: any) {
+            if (error instanceof VendorSettingsError) {
+                return res.status(error.statusCode).json({ success: false, code: error.code, message: error.message });
+            }
+            throw error;
+        }
     });
 
     static updateUserStatus = asyncHandler(async (req: Request, res: Response) => {
@@ -387,7 +542,7 @@ export class UserController {
             ipAddress: req.ip
         });
 
-        res.json({ success: true, user });
+        res.json({ success: true, user: redactUser(user) });
     });
 
     static updateUserRole = asyncHandler(async (req: Request, res: Response) => {
@@ -470,7 +625,7 @@ export class UserController {
             ipAddress: req.ip
         });
 
-        res.json({ success: true, user });
+        res.json({ success: true, user: redactUser(user) });
     });
 
     static verifySeller = asyncHandler(async (req: Request, res: Response) => {
@@ -522,6 +677,6 @@ export class UserController {
             ipAddress: req.ip
         });
 
-        res.json({ success: true, vendor: result });
+        res.json({ success: true, vendor: redactVendor(result) });
     });
 }

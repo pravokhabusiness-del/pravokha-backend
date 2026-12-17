@@ -8,6 +8,18 @@ export const razorpayInstance = new Razorpay({
 });
 
 /**
+ * Constant-time comparison of an expected hex signature with a provided one.
+ * Lengths are checked first because crypto.timingSafeEqual requires equal-length buffers.
+ */
+export function safeSignatureEqual(expected: string, provided: unknown): boolean {
+    if (typeof provided !== 'string' || provided.length === 0) return false;
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    if (expectedBuf.length !== providedBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+/**
  * Validates the Razorpay payment signature
  * @param razorpayOrderId The order ID returned by Razorpay
  * @param razorpayPaymentId The payment ID returned by Razorpay
@@ -25,7 +37,7 @@ export function verifyRazorpaySignature(
         .update(body)
         .digest('hex');
 
-    return expectedSignature === signature;
+    return safeSignatureEqual(expectedSignature, signature);
 }
 
 /**
@@ -43,5 +55,5 @@ export function verifyWebhookSignature(
         .update(rawBody)
         .digest('hex');
 
-    return expectedSignature === signature;
+    return safeSignatureEqual(expectedSignature, signature);
 }

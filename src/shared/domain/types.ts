@@ -30,7 +30,11 @@ export enum PaymentStatus {
     PAID = 'PAID',
     FAILED = 'FAILED',
     REFUNDED = 'REFUNDED',
-    PARTIALLY_REFUNDED = 'PARTIALLY_REFUNDED'
+    PARTIALLY_REFUNDED = 'PARTIALLY_REFUNDED',
+    // Refund requested from the gateway but not yet confirmed as processed
+    REFUND_PENDING = 'REFUND_PENDING',
+    // Gateway rejected the refund (or it could not be initiated); needs manual follow-up
+    REFUND_FAILED = 'REFUND_FAILED'
 }
 
 export enum TransactionStatus {
@@ -46,6 +50,23 @@ export enum PayoutStatus {
     PROCESSING = 'PROCESSING',
     PAID = 'PAID',
     COMPLETED = 'COMPLETED',
+    REJECTED = 'REJECTED',
+    // The manual transfer was attempted and did not go through; the amount returns to the balance
+    FAILED = 'FAILED',
+    // Paused by a Super Admin (for example to let the seller correct payout details); stays reserved
+    ON_HOLD = 'ON_HOLD'
+}
+
+/** How a Super Admin paid a payout manually, outside Pravokha */
+export enum PayoutPaymentMethod {
+    BANK_TRANSFER = 'BANK_TRANSFER',
+    UPI = 'UPI'
+}
+
+/** Verification of a seller's payout details; NULL on the vendor means nothing submitted */
+export enum PayoutDetailsStatus {
+    PENDING = 'PENDING',
+    VERIFIED = 'VERIFIED',
     REJECTED = 'REJECTED'
 }
 
@@ -73,6 +94,12 @@ export enum ReturnStatus {
     REJECTED = 'REJECTED',
     PICKUP_SCHEDULED = 'PICKUP_SCHEDULED',
     PICKED_UP = 'PICKED_UP',
+    // The owning seller confirmed the returned product arrived; only now may a refund start
+    RECEIVED = 'RECEIVED',
+    // Refund requested from the gateway, not yet confirmed as processed
+    REFUND_PENDING = 'REFUND_PENDING',
+    // Refund failed or its gateway result is uncertain; needs manual reconciliation
+    REFUND_FAILED = 'REFUND_FAILED',
     REFUNDED = 'REFUNDED'
 }
 

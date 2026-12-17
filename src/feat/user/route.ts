@@ -20,9 +20,10 @@ router.put('/profile', authenticate, checkAccountStatus, validate({ body: profil
 // Admin Stats (Updated to SUPER_ADMIN/ADMIN)
 router.get('/admin/stats', authenticate, authorize([Role.SUPER_ADMIN, Role.ADMIN]), checkAccountStatus, UserController.getAdminStats);
 
-router.get('/settings/vendor', authenticate, checkAccountStatus, UserController.getVendorSettings);
-router.patch('/settings/vendor', authenticate, checkAccountStatus, validate({ body: vendorSettingsSchema }), UserController.updateVendorSettings);
-router.put('/settings/vendor', authenticate, checkAccountStatus, validate({ body: vendorSettingsSchema }), UserController.updateVendorSettings);
+// Seller store and bank settings: sellers only (other roles must not create or edit vendor records)
+router.get('/settings/vendor', authenticate, authorize([Role.SELLER]), checkAccountStatus, UserController.getVendorSettings);
+router.patch('/settings/vendor', authenticate, authorize([Role.SELLER]), checkAccountStatus, validate({ body: vendorSettingsSchema }), UserController.updateVendorSettings);
+router.put('/settings/vendor', authenticate, authorize([Role.SELLER]), checkAccountStatus, validate({ body: vendorSettingsSchema }), UserController.updateVendorSettings);
 
 
 // Address Routes
@@ -33,6 +34,9 @@ router.delete('/addresses/:id', authenticate, checkAccountStatus, UserController
 
 router.get('/preferences', authenticate, checkAccountStatus, UserPreferenceController.getPreferences);
 router.patch('/preferences', authenticate, checkAccountStatus, validate({ body: userPreferenceSchema }), UserPreferenceController.updatePreferences);
+
+// An administrator deactivates their own account (soft and reversible; nothing is deleted)
+router.post('/me/deactivate', authenticate, authorize([Role.SUPER_ADMIN, Role.ADMIN]), checkAccountStatus, UserController.deactivateOwnAccount);
 
 // Admin User Management (Updated for SUPER_ADMIN access)
 router.get('/', authenticate, authorize([Role.SUPER_ADMIN, Role.ADMIN]), checkAccountStatus, UserController.listUsers);

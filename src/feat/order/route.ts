@@ -26,7 +26,7 @@ router.get('/stats', OrderController.getStats);
 router.get('/:id', requireSellerOrderAccess, OrderController.getOrder);
 
 // Get order history
-router.get('/:id/history', OrderController.getHistory);
+router.get('/:id/history', requireSellerOrderAccess, OrderController.getHistory);
 
 // Cancel order
 router.post('/:id/cancel', OrderController.cancelOrder);
